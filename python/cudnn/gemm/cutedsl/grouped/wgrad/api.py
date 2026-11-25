@@ -84,7 +84,6 @@ def get_grouped_gemm_wgrad_workspace_size_sm100(
 
 from ._bf16_api import GroupedGemmWgradBf16API
 from ..unfused.moe_grouped_gemm_sm90 import schedule_override
-from .moe_grouped_gemm_wgrad_sm90 import use_pingpong_wgrad
 from ._blockscaled_api import (
     GroupedGemmWgradBlockScaledAPI,
     _get_rubin_kernel,
@@ -493,8 +492,7 @@ def _grouped_gemm_wgrad_wrapper(
         accumulate_on_output,
         input_order,
         int(os.getenv("CUDNNFE_CLUSTER_OVERLAP_MARGIN", "0")),
-        # The SM90 schedule is a function of the shapes and tile above plus the forced one, and of the average rows per
-        # expert: the token dimension is dynamic above, so the key carries the schedule the rule picks.
+        # The SM90 schedule is a function of the shapes and tile above plus the forced one.
         schedule_override(),
         atomic_counter_claim,
     )
