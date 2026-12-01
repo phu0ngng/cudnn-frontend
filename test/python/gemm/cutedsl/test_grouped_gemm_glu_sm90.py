@@ -153,6 +153,15 @@ def test_sm90_glu_experts(experts):
     check_glu(problem, run_glu(problem))
 
 
+def test_sm90_glu_int64_offsets():
+    problem = make_problem((256, 0, 768, 512), n=1024, k=512)
+    want = {name: t.clone() for name, t in run_glu(problem).items() if name in ("c_tensor", "d_tensor")}
+    got = run_glu(dict(problem, offsets=problem["offsets"].long()))
+    check_glu(problem, got)
+    for name, expected in want.items():
+        assert torch.equal(got[name], expected), name
+
+
 def test_sm90_glu_geglu_linear_offset_fp16_and_all_empty():
     problem = make_problem((256, 512), n=512, k=256, out_dtype=torch.float16)
     check_glu(problem, run_glu(problem, "geglu", linear_offset=0.25), "geglu", 0.25)
@@ -411,6 +420,16 @@ def test_sm90_dglu_experts(experts):
     counts[-1] = 256
     problem = make_problem(tuple(counts), n=256, k=512, seed=experts)
     check_dglu(problem, run_dglu(problem))
+
+
+def test_sm90_dglu_int64_offsets():
+    problem = make_problem((256, 0, 768, 512), n=512, k=1024, b_major="n")
+    want = run_dglu(problem, deterministic=True)
+    want = {name: want[name].clone() for name in ("d_row_tensor", "dprob_tensor")}
+    got = run_dglu(dict(problem, offsets=problem["offsets"].long()), deterministic=True)
+    check_dglu(problem, got)
+    for name, expected in want.items():
+        assert torch.equal(got[name], expected), name
 
 
 @pytest.mark.parametrize("act", ["dswiglu", "dgeglu"])
