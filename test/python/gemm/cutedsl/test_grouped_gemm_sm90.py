@@ -115,6 +115,16 @@ def test_sm90_grouped_gemm_experts(experts):
     check(problem, run(problem))
 
 
+@pytest.mark.parametrize("direction", ["fwd", "dgrad"])
+def test_sm90_grouped_gemm_int64_offsets(direction):
+    problem = make_problem((256, 0, 768, 512), n=1024, k=512, direction=direction)
+    want = {name: t.clone() for name, t in run(problem).items() if name in ("c_tensor", "d_tensor")}
+    got = run(dict(problem, offsets=problem["offsets"].long()))
+    check(problem, got)
+    for name, expected in want.items():
+        assert torch.equal(got[name], expected), name
+
+
 def test_sm90_grouped_gemm_all_empty():
     # Contract: with no routed rows the kernel exits before any store, so caller-supplied C and D stay untouched.
     problem = make_problem((0, 0, 0), n=256, k=256)
