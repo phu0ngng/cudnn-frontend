@@ -98,6 +98,7 @@ __all__ = [
     "grouped_gemm_srelu_jax_forward",
     "grouped_gemm_glu_hadamard_jax_forward",
     "grouped_gemm_glu_hadamard_quant_jax_forward",
+    "DGLU_OPTIONAL_SFD_COL",
 ]
 
 # Lazy: the jax entry points import jax/cutlass.jax, which must not be pulled in
