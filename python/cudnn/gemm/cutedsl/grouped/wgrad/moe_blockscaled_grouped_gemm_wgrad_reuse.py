@@ -243,7 +243,7 @@ class BlockScaledMoEGroupedGemmWgradReuseKernel(BlockScaledMoEGroupedGemmWgradDe
         scale_a: cute.Tensor,  # SFA: per expert, its 128x4 atoms
         scale_b: cute.Tensor,  # SFB, as SFA
         out,  # cute.Tensor (experts, hidden, intermediate)
-        offs,  # (experts,) cumulative token ends, int32
+        offs,  # (experts,) cumulative token ends, int32 or int64
         workspace: cute.Tensor,  # descriptor slots for experts with a partial K tile, then the claim counter
         max_active_clusters: cutlass.Constexpr,
         stream: cuda.CUstream,

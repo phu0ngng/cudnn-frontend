@@ -165,7 +165,7 @@ class BlockScaledMoEGroupedGemmWgradDenseKernel(BlockScaledMoEGroupedGemmWgradKe
         scale_a: cute.Tensor,  # SFA: per expert, its 128x4 atoms
         scale_b: cute.Tensor,  # SFB, as SFA
         out: cute.Tensor,  # (experts, hidden, intermediate)
-        offs: cute.Tensor,  # (experts,) cumulative token ends, int32
+        offs: cute.Tensor,  # (experts,) cumulative token ends, int32 or int64
         workspace: cute.Tensor,  # the stock kernel's layout: descriptor slots (unused here), then the claim counter
         max_active_clusters: cutlass.Constexpr,
         stream: cuda.CUstream,
