@@ -145,6 +145,7 @@ class GroupedGemmWgradSm100(APIBase):
         atomic_counter_claim: bool = False,
         use_pdl: bool = False,
         launch_pdl_dependents_at_entry: bool = False,
+        streaming_signal_rows: int = 0,
     ) -> None:
         super().__init__()
         self._pending_init_kwargs = dict(locals())
@@ -177,6 +178,8 @@ class GroupedGemmWgradSm100(APIBase):
             else:
                 if detect_framework(kwargs["sample_a"]) == "jax":
                     raise ValueError(_BLOCK_SCALED_JAX_ERROR)
+                if kwargs.pop("streaming_signal_rows"):
+                    raise ValueError("streaming_signal_rows requires the BF16 WGrad backend")
                 self._implementation = GroupedGemmWgradBlockScaledAPI(**kwargs)
             self._kernel = self._implementation._kernel
             self.weight_mode = self._implementation.weight_mode
@@ -246,6 +249,7 @@ class GroupedGemmWgradSm100(APIBase):
         *,
         descriptor_workspace: Optional[torch.Tensor] = None,
         _workspace=None,
+        streaming_signal: Optional[torch.Tensor] = None,
     ) -> None:
         if self._implementation is None:
             raise RuntimeError("Kernel not compiled; call compile() first")
@@ -270,6 +274,10 @@ class GroupedGemmWgradSm100(APIBase):
             execute_kwargs["descriptor_workspace"] = descriptor_workspace
         if _workspace is not None:
             execute_kwargs["_workspace"] = _workspace
+        if streaming_signal is not None:
+            if not isinstance(self._implementation, GroupedGemmWgradBf16API):
+                raise ValueError("streaming_signal requires the BF16 WGrad backend")
+            execute_kwargs["streaming_signal"] = streaming_signal
         self._implementation.execute(**execute_kwargs)
 
 
@@ -328,6 +336,8 @@ def grouped_gemm_wgrad_wrapper_sm100(
     *,
     descriptor_workspace: Optional[torch.Tensor] = None,
     atomic_counter_claim: bool = False,
+    streaming_signal: Optional[torch.Tensor] = None,
+    streaming_signal_rows: int = 0,
 ) -> TupleDict:
     """Compile and execute grouped GEMM wgrad through the selected backend API."""
     if sfa_tensor is not None and detect_framework(a_tensor) == "jax":
@@ -342,6 +352,7 @@ def grouped_gemm_wgrad_wrapper_sm100(
             ("current_stream", current_stream is not None),
             ("descriptor_workspace", descriptor_workspace is not None),
             ("atomic_counter_claim", atomic_counter_claim is not False),
+            ("streaming_signal", streaming_signal is not None or streaming_signal_rows != 0),
         ):
             if rejected:
                 raise ValueError(f"{name} is unsupported for the JAX MXFP8 path")
@@ -384,6 +395,7 @@ def grouped_gemm_wgrad_wrapper_sm100(
         input_order,
         os.getenv("CUDNNFE_CLUSTER_OVERLAP_MARGIN", "0"),
         atomic_counter_claim,
+        streaming_signal_rows,
     )
     memo = _wgrad_wrapper_memo.get(memo_key)
     if memo is not None:
@@ -404,6 +416,7 @@ def grouped_gemm_wgrad_wrapper_sm100(
             global_scale_a=global_scale_a,
             global_scale_b=global_scale_b,
             current_stream=current_stream,
+            streaming_signal=streaming_signal,
         )
         return TupleDict(wgrad_tensor=wgrad_tensor)
 
@@ -473,6 +486,7 @@ def grouped_gemm_wgrad_wrapper_sm100(
         input_order,
         int(os.getenv("CUDNNFE_CLUSTER_OVERLAP_MARGIN", "0")),
         atomic_counter_claim,
+        streaming_signal_rows,
     )
     op = _cache_of_GroupedGemmWgradSm100Objects.get(cache_key)
     if op is None:
@@ -505,6 +519,7 @@ def grouped_gemm_wgrad_wrapper_sm100(
             accumulate_on_output=accumulate_on_output,
             input_order=input_order,
             atomic_counter_claim=atomic_counter_claim,
+            streaming_signal_rows=streaming_signal_rows,
         )
         if output_mode == "dense":
             common["sample_wgrad"] = wgrad_tensor
@@ -535,6 +550,7 @@ def grouped_gemm_wgrad_wrapper_sm100(
         global_scale_a=global_scale_a,
         global_scale_b=global_scale_b,
         current_stream=current_stream,
+        streaming_signal=streaming_signal,
     )
     return TupleDict(wgrad_tensor=wgrad_tensor)
 

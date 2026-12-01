@@ -59,6 +59,10 @@ from .unfused.api import (
 
 from .prepared import PreparedGroupedGemm, prepare_grouped_gemm
 
+# Features a caller can check with getattr(module, name, False).
+#: The SM100-class BF16 wgrad kernel (SM100, SM103, SM107; not the SM90 one) takes streaming_signal and pdl_mode.
+BF16_WGRAD_STREAMING_SIGNAL = True
+
 __all__ = [
     "PreparedGroupedGemm",
     "prepare_grouped_gemm",

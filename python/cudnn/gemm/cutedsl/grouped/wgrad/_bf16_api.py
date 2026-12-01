@@ -71,6 +71,7 @@ class GroupedGemmWgradBf16API(APIBase):
         atomic_counter_claim: bool = False,
         use_pdl: bool = False,
         launch_pdl_dependents_at_entry: bool = False,
+        streaming_signal_rows: int = 0,
     ) -> None:
         if acc_dtype is None:
             acc_dtype = cutlass.Float32
@@ -115,6 +116,9 @@ class GroupedGemmWgradBf16API(APIBase):
         self.atomic_counter_claim = atomic_counter_claim
         self.use_pdl = use_pdl
         self.launch_pdl_dependents_at_entry = launch_pdl_dependents_at_entry
+        if not isinstance(streaming_signal_rows, int) or isinstance(streaming_signal_rows, bool) or streaming_signal_rows < 0:
+            raise ValueError(f"streaming_signal_rows must be a non-negative int, got {streaming_signal_rows!r}")
+        self.streaming_signal_rows = streaming_signal_rows
         self.sf_vec_size = sf_vec_size
         self.sf_fp8_dtype_override = sf_fp8_dtype_override
         self._scale_controls = (
@@ -318,6 +322,7 @@ class GroupedGemmWgradBf16API(APIBase):
             atomic_counter_claim=self.atomic_counter_claim,
             use_pdl=self.use_pdl,
             launch_pdl_dependents_at_entry=self.launch_pdl_dependents_at_entry,
+            streaming_signal_rows=self.streaming_signal_rows,
         )
         hardware_info = cutlass.utils.HardwareInfo()
         max_active_clusters = hardware_info.get_max_active_clusters(self.cluster_shape_mn[0] * self.cluster_shape_mn[1]) - self.num_cluster_overlap_margin
@@ -362,6 +367,12 @@ class GroupedGemmWgradBf16API(APIBase):
             placeholder.element_type = cutlass.Int64
             out_fake = placeholder.iterator
             single_expert_fake = self._make_fake_cute_tensor_from_desc(self.single_expert_wgrad_desc, assumed_align=16)
+        # streaming_signal_rows: the readiness entries follow the scheduler_counter slot, which the API leaves empty.
+        signal_fakes = (
+            (None, self._make_fake_cute_compact_tensor(cutlass.Int32, (1,), (0,), assumed_align=4, dynamic_mode=0, divisibility=1))
+            if self.streaming_signal_rows
+            else ()
+        )
         raw_compiled = cute.compile(
             kernel,
             a_fake,
@@ -372,6 +383,7 @@ class GroupedGemmWgradBf16API(APIBase):
             max_active_clusters,
             fake_stream,
             single_expert_fake,
+            *signal_fakes,
             options="--enable-tvm-ffi",
         )
         cached_workspace = from_dlpack(self._workspace, assumed_align=128, enable_tvm_ffi=True)
@@ -386,7 +398,7 @@ class GroupedGemmWgradBf16API(APIBase):
         else:
             cached_single_expert = None
 
-        def tensor_api(a_tensor, b_tensor, output, offsets, stream, workspace=None) -> None:
+        def tensor_api(a_tensor, b_tensor, output, offsets, stream, workspace=None, streaming_signal=None) -> None:
             out_arg = output if self.weight_mode == MoEWeightMode.DENSE else int(get_data_ptr(output))
             raw_compiled(
                 a_tensor,
@@ -396,6 +408,7 @@ class GroupedGemmWgradBf16API(APIBase):
                 cached_workspace if workspace is None else workspace,
                 stream,
                 cached_single_expert,
+                *(() if streaming_signal is None else (None, streaming_signal)),
             )
 
         self._compiled_kernel = tensor_api
@@ -485,6 +498,21 @@ class GroupedGemmWgradBf16API(APIBase):
         if get_device(wgrad_ptrs) != self.a_desc.device:
             raise ValueError(f"wgrad_ptrs must be on {self.a_desc.device}, got {get_device(wgrad_ptrs)}")
 
+    def _validate_streaming_signal(self, streaming_signal, tokens_sum: int) -> None:
+        """``streaming_signal`` goes with ``streaming_signal_rows``: a contiguous int32 vector with an entry per
+        ``streaming_signal_rows`` token rows, on the operands' device."""
+        if (streaming_signal is None) != (self.streaming_signal_rows == 0):
+            raise ValueError("streaming_signal is required with streaming_signal_rows > 0 and forbidden without it")
+        if streaming_signal is None:
+            return
+        desc = self._make_tensor_desc(streaming_signal, name="streaming_signal", canonical=True)
+        entries = -(-tokens_sum // self.streaming_signal_rows)
+        if desc.ndim != 1 or desc.dtype is not cutlass.Int32 or desc.stride != (1,) or desc.shape[0] < entries:
+            raise ValueError(f"streaming_signal must be a contiguous rank-1 int32 tensor with at least {entries} entries, got {desc.shape} {desc.dtype}")
+        if desc.device != self.a_desc.device:
+            raise ValueError(f"streaming_signal device mismatch: expected {self.a_desc.device}, got {desc.device}")
+        self._validate_data_alignment(streaming_signal, "streaming_signal", 4)
+
     def execute(
         self,
         a_tensor: torch.Tensor,
@@ -498,6 +526,7 @@ class GroupedGemmWgradBf16API(APIBase):
         global_scale_b: Optional[torch.Tensor] = None,
         current_stream: Optional[cuda.CUstream] = None,
         _workspace=None,
+        streaming_signal: Optional[torch.Tensor] = None,
     ) -> None:
         if current_stream is None:
             # torch inputs stay ordered with the caller's current torch stream;
@@ -516,6 +545,7 @@ class GroupedGemmWgradBf16API(APIBase):
                 raise ValueError(f"BF16 forbids scale control {name}")
         operands = (a_tensor, b_tensor, offsets_tensor, wgrad_tensor, wgrad_ptrs)
         validate_once(self._validated_signatures, self.validate_live_operands, operands)
+        self._validate_streaming_signal(streaming_signal, get_shape(a_tensor)[1])
 
         # Per call: data pointers change even when the metadata does not.
         debug_validate_offsets(
@@ -551,4 +581,4 @@ class GroupedGemmWgradBf16API(APIBase):
                 a_tensor = a_tensor.as_strided(get_shape(a_tensor), (0, 1))
             if self.b_major == "k":
                 b_tensor = b_tensor.as_strided(get_shape(b_tensor), (1, 0))
-        self._compiled_kernel(a_tensor, b_tensor, output, offsets_tensor, current_stream, scratch)
+        self._compiled_kernel(a_tensor, b_tensor, output, offsets_tensor, current_stream, scratch, streaming_signal)
