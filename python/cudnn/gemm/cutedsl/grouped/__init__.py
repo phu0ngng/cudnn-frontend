@@ -59,6 +59,10 @@ from .unfused.api import (
 
 from .prepared import PreparedGroupedGemm, prepare_grouped_gemm
 
+# Features a caller can check with getattr(module, name, False).
+#: The MXFP8 dGLU kernels skip the column-quantized D when sfd_col_tensor is None.
+DGLU_OPTIONAL_SFD_COL = True
+
 __all__ = [
     "PreparedGroupedGemm",
     "prepare_grouped_gemm",
