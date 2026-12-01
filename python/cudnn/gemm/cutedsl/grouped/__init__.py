@@ -65,6 +65,10 @@ from .unfused.api import (
 
 from .prepared import PreparedGroupedGemm, prepare_grouped_gemm
 
+# Features a caller can check with getattr(module, name, False).
+#: The SM90 plain grouped GEMM takes streaming_output_notify (N_CHUNK), as the SM100 one does.
+SM90_STREAMING_OUTPUT_NOTIFY = True
+
 __all__ = [
     "PreparedGroupedGemm",
     "prepare_grouped_gemm",
