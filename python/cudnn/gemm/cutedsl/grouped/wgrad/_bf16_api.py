@@ -130,6 +130,8 @@ class GroupedGemmWgradBf16API(APIBase):
         if not isinstance(streaming_signal_rows, int) or isinstance(streaming_signal_rows, bool) or streaming_signal_rows < 0:
             raise ValueError(f"streaming_signal_rows must be a non-negative int, got {streaming_signal_rows!r}")
         self.streaming_signal_rows = streaming_signal_rows
+        if self._is_sm90 and (atomic_counter_claim or use_pdl or launch_pdl_dependents_at_entry or streaming_signal_rows):
+            raise NotImplementedError("atomic_counter_claim, the PDL options and streaming_signal_rows are not supported by the SM90 wgrad kernel")
         self.sf_vec_size = sf_vec_size
         self.sf_fp8_dtype_override = sf_fp8_dtype_override
         self._scale_controls = (
