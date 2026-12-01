@@ -644,6 +644,8 @@ def grouped_gemm_wgrad_wrapper_sm100(
     descriptor_workspace: Optional[torch.Tensor] = None,
     atomic_counter_claim: bool = False,
     scheduler_counter_tensor: Optional[torch.Tensor] = None,
+    streaming_signal: Optional[torch.Tensor] = None,
+    streaming_signal_rows: int = 0,
 ) -> TupleDict:
     """Compile and execute grouped GEMM wgrad through the selected backend API (SM100+, tcgen05).
 
