@@ -10,7 +10,7 @@ This module contains:
 - CPU-side reference and validation utilities
 - Kernel configuration and validation functions
 - Kernel helper functions that don't depend on kernel instance state
-- Streaming signal schedulers: the signal pointer, the signal workspace byte map and its reset
+- Streaming signal schedulers: cluster fences, mbarrier ops, the signal workspace byte map and its reset
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ from cudnn._cutlass_helpers.warp_reduce import target_needs_shuffle_amax, warp_a
 from cudnn._cutlass_compat import LayoutEnum
 import cutlass.cute.testing as testing
 from cutlass.cute.nvgpu import cpasync, tcgen05
-from cutlass.cutlass_dsl import T, dsl_user_op
+from cutlass.cutlass_dsl import Boolean, T, dsl_user_op
 import cutlass.utils as utils
 import cutlass.utils.blackwell_helpers as sm100_utils
 import cutlass.utils.blockscaled_layout as blockscaled_utils
@@ -936,12 +936,14 @@ def compute_stages(
     generate_sfd: bool,
     num_epilog_warps: int = 4,
     bias_dtype=None,
+    generate_sfd_col: bool = True,
     num_c_stage: Optional[int] = None,
 ) -> Tuple[int, int, int, int, int, int]:
     """Compute the number of pipeline stages for A/B/D operands based on heuristics.
 
     :param num_epilog_warps: Number of epilogue warps (default 4, may differ for DGLU).
     :param bias_dtype: Bias element type (e.g. cutlass.BFloat16) when bias enabled, None otherwise.
+    :param generate_sfd_col: With ``generate_sfd``: a column-quantized D is staged next to D (False: D only).
     :param num_c_stage: C stages (None: 2 with ``generate_sfd``, else 1); the smem freed goes to A/B stages.
     :return: (num_acc_stage, num_ab_stage, num_c_stage, num_d_stage, num_tile_stage, num_bias_stage)
     """
@@ -1005,7 +1007,7 @@ def compute_stages(
     c_bytes_per_stage = cute.size_in_bytes(c_dtype, c_smem_layout_staged_one)
     c_bytes = c_bytes_per_stage * num_c_stage
     d_bytes_per_stage = cute.size_in_bytes(d_dtype, d_smem_layout_staged_one)
-    d_bytes = d_bytes_per_stage * num_d_stage * (2 if generate_sfd else 1)
+    d_bytes = d_bytes_per_stage * num_d_stage * (2 if generate_sfd and generate_sfd_col else 1)
     amax_bytes = get_amax_smem_size(num_epilog_warps) if d_dtype == cutlass.BFloat16 else 0
     # Bias SMEM stages
     if bias_dtype is not None:
@@ -1350,7 +1352,7 @@ def epilog_gmem_copy_and_partition(
 
 
 # ---------------------------------------------------------------------------
-# Streaming signal schedulers: device-side signal pointer, host-side workspace byte map and reset
+# Streaming signal schedulers: device-side cluster fences and mbarrier ops, host-side workspace byte map and reset
 # ---------------------------------------------------------------------------
 
 #: Bytes from the claim counter to ``signal[]``.  ``streaming_signal_workspace_offsets`` is the host's
@@ -1368,6 +1370,39 @@ def streaming_signal_ptr(counter_ptr, *, loc=None, ip=None):
         AddressSpace.gmem,
         assumed_align=4,
     )
+
+
+@dsl_user_op
+def mbarrier_try_wait_parity_relaxed_cluster(mbar_ptr, phase: Int32, *, loc=None, ip=None) -> Boolean:
+    """``mbarrier.try_wait.parity.relaxed.cluster``: a strong read of a peer's arrive with no acquire, so no L1
+    invalidation per poll.  Follow the successful poll with an acquire fence (an acquire pattern)."""
+    return Boolean(
+        nvvm.mbarrier_wait_parity(
+            mbar_ptr.to_llvm_ptr(loc=loc, ip=ip),
+            Int32(phase).ir_value(loc=loc, ip=ip),
+            nvvm.MBarrierWaitKind.TRY,
+            scope=nvvm.MemScopeKind.CLUSTER,
+            order=nvvm.MemOrderKind.RELAXED,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def fence_release_sync_restrict_shared_cta_cluster(*, loc=None, ip=None) -> None:
+    """``fence.release.sync_restrict::shared::cta.cluster``: a cluster-scope release of this thread's (and, through a
+    barrier, its warp's) earlier operations on ``.shared::cta`` objects only, for a relaxed ``.cluster`` mbarrier arrive
+    after it.  ``MEMBAR.ALL.CTA`` on SM100 / SM107, not the ``MEMBAR.ALL.GPU`` of ``fence.release.cluster``."""
+    nvvm.fence_sync_restrict(nvvm.MemOrderKind.RELEASE, loc=loc, ip=ip)
+
+
+@dsl_user_op
+def fence_acquire_sync_restrict_shared_cluster_cluster(*, loc=None, ip=None) -> None:
+    """``fence.acquire.sync_restrict::shared::cluster.cluster``: after a relaxed ``.cluster`` mbarrier wait, a cluster-scope
+    acquire that orders this thread's later operations on ``.shared::cluster`` objects only.  No SASS on SM100 / SM107
+    (no ``CCTL.IVALL``: shared memory is not cached in L1)."""
+    nvvm.fence_sync_restrict(nvvm.MemOrderKind.ACQUIRE, loc=loc, ip=ip)
 
 
 # ---- The signal workspace byte map: the producer's and this consumer's contract ----
