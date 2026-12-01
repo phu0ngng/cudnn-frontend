@@ -183,7 +183,7 @@ class MoEGroupedGemmWgradWideBF16Kernel:
         mat_a: cute.Tensor,  # (MA, M) M-major view of a
         mat_b: cute.Tensor,  # (M, NB)
         out: cute.Tensor,  # (E, MA, NB)
-        offs: cute.Tensor,  # (E,) int32 cumulative token ends
+        offs: cute.Tensor,  # (E,) int32 or int64 cumulative token ends
         workspace: cute.Tensor,  # atomic_counter_claim: the counter
         max_active_clusters: cutlass.Constexpr,
         stream: cuda.CUstream,
