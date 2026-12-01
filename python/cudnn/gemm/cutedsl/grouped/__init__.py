@@ -69,6 +69,8 @@ from .prepared import PreparedGroupedGemm, prepare_grouped_gemm
 #: The grouped GEMM class APIs and wrapper functions take int64 offsets as well as int32 ones with torch
 #: tensors; JAX arrays, through the *_jax_* entry points or a wrapper, take int32 only.
 INT64_OFFSETS = True
+#: The SM90 plain grouped GEMM takes streaming_output_notify (N_CHUNK), as the SM100 one does.
+SM90_STREAMING_OUTPUT_NOTIFY = True
 
 __all__ = [
     "PreparedGroupedGemm",
