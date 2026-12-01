@@ -69,6 +69,16 @@ def test_sm90_wgrad_matches_reference(case):
     assert_grouped_gemm_wgrad_close(actual, grouped_gemm_wgrad_bf16_reference(problem))
 
 
+def test_sm90_wgrad_int64_offsets():
+    group_k_list, m, n, a_major, b_major, dtype, _, _ = CASES["default"]
+    problem = make_grouped_gemm_wgrad_bf16_problem(group_k_list=group_k_list, m=m, n=n, a_major=a_major, b_major=b_major, output_dtype=dtype, initial_value=3.0)
+    want = run_wrapper(problem).clone()
+    actual = run_wrapper(problem, offsets_tensor=problem["offsets"].long())
+    torch.cuda.synchronize()
+    assert_grouped_gemm_wgrad_close(actual, grouped_gemm_wgrad_bf16_reference(problem))
+    assert torch.equal(actual, want)
+
+
 def test_sm90_wgrad_class_api_reuses_compile_across_token_counts():
     sample = make_grouped_gemm_wgrad_bf16_problem(group_k_list=(256, 256), m=256, n=256, a_major="m", b_major="n")
     op = cudnn.GroupedGemmWgradSm90(
