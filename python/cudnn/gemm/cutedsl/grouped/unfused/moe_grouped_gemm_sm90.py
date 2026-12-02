@@ -984,7 +984,7 @@ class MoEGroupedGemmBf16KernelSm90(StreamingInputSignalMixin):
                 if ab_producer_state.count < k_tile_cnt:
                     peek_ab_empty_status = ab_pipeline.producer_try_acquire(ab_producer_state)
 
-                for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
+                for _ in cutlass.range(0, k_tile_cnt, 1, unroll=1):
                     tAgA_k = tAgA_slice[(None, ab_producer_state.count)]
                     if cutlass.const_expr(not self.gate_then_up):
                         tBgB_k = tBgB_slice[(None, ab_producer_state.count)]
@@ -1134,7 +1134,7 @@ class MoEGroupedGemmBf16KernelSm90(StreamingInputSignalMixin):
                 warpgroup.fence()
 
                 prologue_mma_cnt = cutlass.min(k_pipe_mmas, k_tile_cnt)
-                for k_tile in cutlass.range(0, prologue_mma_cnt, 1, unroll=1):
+                for _ in cutlass.range(0, prologue_mma_cnt, 1, unroll=1):
                     ab_pipeline.consumer_wait(ab_consumer_read_state)
                     for kblock_idx in cutlass.range_constexpr(num_k_blocks):
                         kblock_coord = (None, None, kblock_idx, ab_consumer_read_state.index)
@@ -1143,7 +1143,7 @@ class MoEGroupedGemmBf16KernelSm90(StreamingInputSignalMixin):
                     warpgroup.commit_group()
                     ab_consumer_read_state.advance()
 
-                for k_tile in cutlass.range(prologue_mma_cnt, k_tile_cnt, 1, unroll=1):
+                for _ in cutlass.range(prologue_mma_cnt, k_tile_cnt, 1, unroll=1):
                     ab_pipeline.consumer_wait(ab_consumer_read_state)
                     for kblock_idx in cutlass.range_constexpr(num_k_blocks):
                         kblock_coord = (None, None, kblock_idx, ab_consumer_read_state.index)
@@ -1158,7 +1158,7 @@ class MoEGroupedGemmBf16KernelSm90(StreamingInputSignalMixin):
                     # All of this tile's WGMMAs are issued: the other warp group's mainloop may start.
                     mma_turn_next.arrive()
                 warpgroup.wait_group(0)
-                for k_tile in cutlass.range(0, prologue_mma_cnt, 1, unroll=1):
+                for _ in cutlass.range(0, prologue_mma_cnt, 1, unroll=1):
                     ab_pipeline.consumer_release(ab_consumer_release_state)
                     ab_consumer_release_state.advance()
 
