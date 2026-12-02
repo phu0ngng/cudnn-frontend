@@ -70,6 +70,8 @@ from .prepared import PreparedGroupedGemm, prepare_grouped_gemm
 # Features a caller can check with getattr(module, name, False).
 #: The SM90 plain grouped GEMM takes streaming_output_notify (N_CHUNK), as the SM100 one does.
 SM90_STREAMING_OUTPUT_NOTIFY = True
+#: The SM100-class BF16 wgrad kernel (SM100, SM103, SM107; not the SM90 one) takes streaming_signal and pdl_mode.
+BF16_WGRAD_STREAMING_SIGNAL = True
 
 __all__ = [
     "PreparedGroupedGemm",
