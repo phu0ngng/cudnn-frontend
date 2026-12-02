@@ -72,6 +72,9 @@ from .prepared import PreparedGroupedGemm, prepare_grouped_gemm
 SM90_STREAMING_OUTPUT_NOTIFY = True
 #: The SM100-class BF16 wgrad kernel (SM100, SM103, SM107; not the SM90 one) takes streaming_signal and pdl_mode.
 BF16_WGRAD_STREAMING_SIGNAL = True
+#: The grouped GEMM class APIs and wrapper functions take int64 offsets as well as int32 ones with torch
+#: tensors; JAX arrays, through the *_jax_* entry points or a wrapper, take int32 only.
+INT64_OFFSETS = True
 
 __all__ = [
     "PreparedGroupedGemm",
@@ -116,6 +119,7 @@ __all__ = [
     "grouped_gemm_srelu_jax_forward",
     "grouped_gemm_glu_hadamard_jax_forward",
     "grouped_gemm_glu_hadamard_quant_jax_forward",
+    "INT64_OFFSETS",
 ]
 
 # Lazy: the jax entry points import jax/cutlass.jax, which must not be pulled in
