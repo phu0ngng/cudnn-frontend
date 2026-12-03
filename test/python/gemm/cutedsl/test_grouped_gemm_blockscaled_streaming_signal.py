@@ -3,7 +3,9 @@
 
 """Streaming signal options of the SM100 block-scaled grouped GEMM kernels: N_CHUNK output notify on the MXFP8 quant
 kernel (FC2); the input signal on the MXFP8 SwiGLU kernel (FC1), with stock SF atoms or ``compact_sfa_sf_warp``, and on
-the BF16 and MXFP8 dSwiGLU kernels.
+the BF16 and MXFP8 dSwiGLU kernels.  On SM107 the GLU and MXFP8 dGLU cases run the Rubin twins (stock SF atoms, or the
+compact rows in the 128-lane SFA TMEM layout; the N_CHUNK cases skip there), whose dGLU dprob is an FP32 atomic sum
+compared within 8 FP32 eps of max |dprob|.  The "nvfp4_" variants run the NVFP4 recipe on the Rubin GLU only.
 
 The options reorder tiles, wait and count; they never change the tile math, so every output must be raw-byte equal to
 the stock dynamic scheduler's.  Input direction: the producer writes A (dY) and its scales, then releases ``signal[t] =
@@ -195,6 +197,11 @@ MATCH_CASES = [
     ("dglu_bf16", "signal", "small_experts_64"),
     ("dglu", "signal", "small_experts_64"),
     ("dglu", "compact_signal", "small_experts_64"),
+    ("glu", "nvfp4_signal", "uneven"),
+    ("glu", "nvfp4_compact", "uneven"),
+    ("glu", "nvfp4_compact", "big_expert"),
+    ("glu", "nvfp4_compact_trigger", "uneven"),
+    ("glu", "nvfp4_compact_signal", "small_experts_64"),
 ]
 MATCH_L0 = [
     ("glu", "trigger", "uneven"),
@@ -206,6 +213,7 @@ MATCH_L0 = [
     ("glu", "signal", "small_experts_64"),
     ("dglu_bf16", "signal", "small_experts_64"),
     ("dglu", "signal", "small_experts_64"),
+    ("glu", "nvfp4_compact", "uneven"),
 ]
 
 
@@ -213,8 +221,8 @@ MATCH_L0 = [
 def test_signal_matches_dynamic(kind, variant, routing):
     """Every M tile ready at launch: the outputs equal the stock dynamic scheduler's bytes."""
     tokens = bs.ROUTINGS[routing]
-    problem = bs.make_problem(kind, tokens, seed=len(routing))
-    expected, _ = bs.Launcher(bs.stock_kernel(kind, len(tokens)), problem)(problem)
+    problem = bs.make_problem(kind, tokens, seed=len(routing), recipe=bs.variant_recipe(variant))
+    expected, _ = bs.Launcher(bs.stock_kernel(kind, len(tokens), recipe=problem["recipe"]), problem)(problem)
     kernel = bs.make_kernel(kind, len(tokens), **bs.variant_options(kind, problem, variant))
     got, _ = bs.Launcher(kernel, problem)(problem)
     torch.cuda.synchronize()
@@ -222,26 +230,72 @@ def test_signal_matches_dynamic(kind, variant, routing):
     assert not torch.isnan(got["d"].float()).any()
 
 
+# (kind, variant, K): several compact SFA boxes per tile (MXFP8: 4 K tiles of 128 per box; NVFP4: 2 K tiles of 256), so
+# boxes are handed to the MMA within a tile as well as across tiles; on SM100 the SF warp's longer K loop.
+LONG_K_CASES = [("glu", "compact", 1536), ("dglu", "compact_signal", 2048), ("glu", "nvfp4_compact_signal", 2560)]
+
+
+@pytest.mark.parametrize("kind, variant, k", bs.levels(LONG_K_CASES, LONG_K_CASES, lambda kind, variant, k: f"{bs.KIND_IDS[kind]}-{variant}-k{k}"))
+def test_compact_sfa_long_k_matches_dynamic(kind, variant, k):
+    """Compact SFA over 10 to 16 K tiles: the outputs equal the stock dynamic scheduler's bytes."""
+    tokens = bs.ROUTINGS["uneven"]
+    problem = bs.make_problem(kind, tokens, k=k, seed=k, recipe=bs.variant_recipe(variant))
+    expected, _ = bs.Launcher(bs.stock_kernel(kind, len(tokens), recipe=problem["recipe"]), problem)(problem)
+    got, _ = bs.Launcher(bs.make_kernel(kind, len(tokens), **bs.variant_options(kind, problem, variant)), problem)(problem)
+    torch.cuda.synchronize()
+    bs.assert_same_bytes(got, expected, f"{kind} {variant} K = {k}")
+    assert not torch.isnan(got["d"].float()).any()
+
+
+@pytest.mark.L0
+def test_compact_sfa_tmem_layout_bit_reaches_d():
+    """SM107 negative control: the compact rows sit in TMEM in the 128-lane SFA layout, which the MMA reads only with the
+    instruction descriptor's SFA layout bit (26) set.  The same kernel with that bit cleared reads them as the stock
+    layout, and its D differs from the stock bytes, so the byte comparisons above see a wrong SFA layout.  NVFP4 only:
+    with the bit cleared the MXFP8 kernel faults (misaligned shared address) instead of returning a D."""
+    import cutlass
+
+    if not bs.is_rubin():
+        pytest.skip("the 128-lane SFA TMEM layout is SM107's")
+    tokens = bs.ROUTINGS["uneven"]
+    for recipe in ("nvfp4",):
+        problem = bs.make_problem("glu", tokens, seed=5, recipe=recipe)
+        expected, _ = bs.Launcher(bs.stock_kernel("glu", len(tokens), recipe=recipe), problem)(problem)
+        kernel = bs.make_kernel("glu", len(tokens), recipe=recipe, use_dynamic_sched=True, compact_sfa_sf_warp=True)
+        layout_bit_set = kernel._compact_sfa_idesc
+        kernel._compact_sfa_idesc = lambda: cutlass.Int32(layout_bit_set()) & ~(1 << 26)
+        kernel.test_compile_key = (*kernel.test_compile_key, "sfa_layout_bit_cleared")
+        got, _ = bs.Launcher(kernel, problem)(problem)
+        torch.cuda.synchronize()
+        assert not torch.equal(got["d"].view(torch.int16), expected["d"].view(torch.int16)), f"{recipe}: D is the stock bytes without the SFA layout bit"
+
+
 POISON_CASES = [
-    ("glu", "a", False),
-    ("glu", "sfa", False),
-    ("glu", "sfa", True),
-    ("dglu_bf16", "a", False),
-    ("dglu", "a", False),
-    ("dglu", "sfa", False),
-    ("dglu", "sfa", True),
+    ("glu", "a", False, "mxfp8"),
+    ("glu", "sfa", False, "mxfp8"),
+    ("glu", "sfa", True, "mxfp8"),
+    ("dglu_bf16", "a", False, "mxfp8"),
+    ("dglu", "a", False, "mxfp8"),
+    ("dglu", "sfa", False, "mxfp8"),
+    ("dglu", "sfa", True, "mxfp8"),
+    ("glu", "sfa", False, "nvfp4"),
+    ("glu", "sfa", True, "nvfp4"),
 ]
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("kind, late, compact", POISON_CASES, ids=[f"{bs.KIND_IDS[k]}-late_{late}{'-compact' * c}" for k, late, c in POISON_CASES])
-def test_poison_reaches_d(kind, late, compact):
+@pytest.mark.parametrize(
+    "kind, late, compact, recipe",
+    POISON_CASES,
+    ids=[f"{bs.KIND_IDS[k]}-late_{late}{'-compact' * c}{'-nvfp4' * (r == 'nvfp4')}" for k, late, c, r in POISON_CASES],
+)
+def test_poison_reaches_d(kind, late, compact, recipe):
     """The detector works: with A (dY) codes, SFA atoms or compact SFA rows poisoned, the stock scheduler's D holds NaN,
-    so the producer tests see an early read of any of them."""
+    so the producer tests see an early read of any of them.  NVFP4 codes have no NaN, so there the scales carry it."""
     tokens = bs.ROUTINGS["uneven"]
-    problem = bs.make_problem(kind, tokens, seed=1)
+    problem = bs.make_problem(kind, tokens, seed=1, recipe=recipe)
     bs.poison_inputs(problem, late)
-    out, _ = bs.Launcher(bs.make_kernel(kind, len(tokens), use_dynamic_sched=True, compact_sfa_sf_warp=compact), problem)(problem)
+    out, _ = bs.Launcher(bs.make_kernel(kind, len(tokens), recipe=recipe, use_dynamic_sched=True, compact_sfa_sf_warp=compact), problem)(problem)
     torch.cuda.synchronize()
     assert torch.isnan(out["d"].float()).any(), f"poisoned {late} left D finite"
 
@@ -262,7 +316,11 @@ def rejected(kind, compact):
 
     if compact:
         one_cta = dict(use_2cta_instrs=False, mma_tiler_mn=(128, 256), cluster_shape_mn=(1, 1))
-        options = [one_cta] + ([dict(sf_vec_size=16), dict(glu_layout="gate_then_up")] if kind == "glu" else [])
+        if bs.is_rubin():
+            # The Rubin GLU also takes NVFP4; both Rubin twins reject B-reuse (a 512-row MMA tile); the Rubin dGLU is MXFP8 only.
+            options = [one_cta, dict(mma_tiler_mn=(512, 256))] + ([dict(sf_vec_size=16)] if kind == "dglu" else [])
+        else:
+            options = [one_cta] + ([dict(sf_vec_size=16), dict(glu_layout="gate_then_up")] if kind == "glu" else [])
         return [(dict(use_dynamic_sched=True, compact_sfa_sf_warp=True, **extra), ValueError, "compact_sfa_sf_warp") for extra in options]
     signal = dict(use_dynamic_sched=True, streaming_signal_capacity=4)
     cases = [
@@ -286,7 +344,7 @@ def test_input_signal_rejects_invalid(kind, compact):
         with pytest.raises(error, match=message):
             bs.make_kernel(kind, 4, **options)
     if kind == "glu" and compact:
-        # K = 384 is a whole number of SF atoms but not of the SF warp's 4-K-tile loads.
+        # K = 384 is a whole number of SF atoms but not of the SF warp's 4-K-tile loads (on SM107: of the 512-deep boxes).
         import cutlass.cute as cute
 
         problem = bs.make_problem("glu", [256, 0, 0, 0], k=384)
@@ -301,24 +359,26 @@ def test_pdl_rejected_behind_helper_kernel():
     launch is the GEMM's own helper_kernel (discrete B descriptors, dynamic claim counter reset) the kernel would read
     them unsynchronized: rejected at construction where the constructor can tell, else (the GLU and quant kernels, whose
     helper also depends on ``scheduler_counter``) at trace time.  The input signal and the quant kernel's own N_CHUNK
-    reset keep use_pdl."""
+    reset keep use_pdl.  On SM107 the GLU and dGLU are the Rubin twins; the quant kernel takes no N_CHUNK there."""
     import cutlass.cute as cute
     from cudnn.gemm.cutedsl.grouped.moe_utils import MoEWeightMode
 
+    kinds = ("glu", "dglu_bf16", "dglu") if bs.is_rubin() else ("glu", "dglu_bf16", "dglu", "quant")
     discrete = dict(use_dynamic_sched=True, weight_mode=MoEWeightMode.DISCRETE, use_pdl=True)
-    for kind in ("glu", "dglu_bf16", "dglu", "quant"):
+    for kind in kinds:
         with pytest.raises(ValueError, match="helper_kernel"):
             bs.make_kernel(kind, 4, **discrete)
     for kind in ("dglu_bf16", "dglu"):
         with pytest.raises(ValueError, match="helper_kernel"):
             bs.make_kernel(kind, 4, use_dynamic_sched=True, use_pdl=True)
         bs.make_kernel(kind, 4, use_dynamic_sched=True, streaming_signal_capacity=4, use_pdl=True)
-    with pytest.raises(ValueError, match="helper_kernel"):
-        bs.notify_kernel(4, 1024, 256, caller_reset=True, use_pdl=True)
-    bs.notify_kernel(4, 1024, 256, use_pdl=True)
+    if not bs.is_rubin():
+        with pytest.raises(ValueError, match="helper_kernel"):
+            bs.notify_kernel(4, 1024, 256, caller_reset=True, use_pdl=True)
+        bs.notify_kernel(4, 1024, 256, use_pdl=True)
     bs.make_kernel("glu", 4, use_dynamic_sched=True, streaming_signal_capacity=4, use_pdl=True)
     # The dynamic scheduler with no scheduler_counter: the helper resets the claim counter, known only at trace time.
-    for kind in ("glu", "quant"):
+    for kind in [kind for kind in ("glu", "quant") if kind in kinds]:
         problem = bs.make_problem(kind, [256, 256, 0, 0])
         kernel = bs.make_kernel(kind, 4, use_dynamic_sched=True, use_pdl=True)
         with pytest.raises(ValueError, match="helper_kernel"):
