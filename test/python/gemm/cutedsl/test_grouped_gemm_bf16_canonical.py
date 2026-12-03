@@ -192,3 +192,93 @@ def test_class_api_rejects_layout_mismatch():
     api.execute(a_tensor=a, **kwargs)
     with pytest.raises(ValueError, match="layout mismatch"):
         api.execute(a_tensor=problem["a"], **kwargs)
+
+
+BARRIER_PROBE = """
+import collections
+import json
+import re
+import sys
+
+import cutlass.cute as cute
+import torch
+from cutlass.cute.runtime import from_dlpack, make_fake_stream
+
+from cudnn.gemm.cutedsl.grouped.wgrad.moe_grouped_gemm_wgrad_wide import MoEGroupedGemmWgradWideBF16Kernel
+from gemm.cutedsl.test_grouped_gemm_wgrad_bf16_utils import make_grouped_gemm_wgrad_bf16_problem
+
+operation = sys.argv[1]
+found = {"aligned": collections.Counter(), "unaligned": collections.Counter()}
+compile_ = cute.compile
+
+
+def count_barriers(*args, **kwargs):
+    compiled = compile_(*args, **kwargs)
+    # Only the GEMM kernel; the occupancy query compiles a probe kernel too.
+    if hasattr(args[0], "threads_per_cta"):
+        found["cta_threads"] = args[0].threads_per_cta
+        for op, aligned, operands in re.findall(r"^\\s*(?:@!?%\\w+\\s+)?(bar|barrier)\\.(?:sync|arrive)(\\.aligned)?\\s+([^;]*);", compiled.__ptx__, re.M):
+            found["aligned" if op == "bar" or aligned else "unaligned"][re.sub(r"\\s", "", operands)] += 1
+    return compiled
+
+
+cute.compile = count_barriers
+if operation in ("wgrad_wide_counter", "wgrad_wide_counter_pdl"):
+    # The wide kernel claiming from a caller's scheduler_counter, as launches that split one wgrad do.
+    p = make_grouped_gemm_wgrad_bf16_problem(m=256, n=512)
+    kernel = MoEGroupedGemmWgradWideBF16Kernel(expert_cnt=p["experts"], atomic_counter_claim=True, use_pdl=operation.endswith("_pdl"))
+    workspace = torch.zeros(kernel.get_workspace_bytes(), dtype=torch.uint8, device="cuda")
+    counter = torch.zeros(1, dtype=torch.int32, device="cuda")
+
+    def operand(tensor, align):
+        return from_dlpack(tensor, assumed_align=align, enable_tvm_ffi=True)
+
+    cute.compile(
+        kernel,
+        operand(p["a"], 16),
+        operand(p["b"], 16),
+        operand(p["output"], 16),
+        operand(p["offsets"], 4),
+        operand(workspace, 128),
+        1,
+        make_fake_stream(use_tvm_ffi_env_stream=False),
+        None,
+        operand(counter, 4),
+        options="--enable-tvm-ffi",
+    )
+print(json.dumps(found))
+"""
+
+# Named barriers each kernel reaches only from warp-role branches: {barrier id: participating threads}.
+ROLE_BARRIERS = {
+    "wgrad_wide_counter": {1: 256, 2: 288},
+    "wgrad_wide_counter_pdl": {1: 256, 2: 288},
+}
+
+
+@pytest.mark.parametrize("operation", ["wgrad_wide_counter", "wgrad_wide_counter_pdl"])
+def test_warp_role_barriers_are_subset_barriers(operation, tmp_path):
+    """A named barrier reached from a warp-role branch is the unaligned ``barrier.sync``; the aligned ``bar.sync``
+    appears only for the whole CTA.
+
+    Compiled in a fresh process, so no cache skips the compile."""
+    import json
+    import os
+    import subprocess
+    import sys
+
+    env = dict(
+        os.environ,
+        CUDNN_FRONTEND_DISABLE_COMPILED_CACHE="1",
+        CUTE_DSL_DISABLE_FILE_CACHING="1",
+        CUTE_DSL_KEEP_PTX="1",
+        CUTE_DSL_DUMP_DIR=str(tmp_path),
+        PYTHONPATH=os.pathsep.join(sys.path),
+    )
+    proc = subprocess.run([sys.executable, "-c", BARRIER_PROBE, operation], env=env, capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr[-4000:]
+    found = json.loads(proc.stdout.strip().splitlines()[-1])
+    cta_threads = found["cta_threads"]
+    assert all(operands.split(",")[1:] in ([], [str(cta_threads)]) for operands in found["aligned"]), found
+    unaligned = {int(barrier_id): int(threads) for barrier_id, threads in (operands.split(",") for operands in found["unaligned"])}
+    assert unaligned == ROLE_BARRIERS[operation], found
