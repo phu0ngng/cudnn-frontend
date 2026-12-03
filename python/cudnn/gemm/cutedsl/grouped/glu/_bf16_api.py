@@ -331,7 +331,7 @@ class GroupedGemmGluBf16API(APIBase):
             # SM90 loads each tile's gate and up weight rows as two TMA boxes: any SM90 tile and schedule, both activations.
             self._not_implemented_error_if(n % 256 != 0, "gate_then_up GLU requires each gate/up branch N divisible by 128; padding is not implicit")
         elif self.glu_layout == "gate_then_up":
-            self._not_implemented_error_if(compute_capability not in (100, 103), "gate_then_up GLU requires SM100/103")
+            self._not_implemented_error_if(compute_capability not in (100, 103, 107), "gate_then_up GLU requires SM100/103/107")
             self._not_implemented_error_if(n % 256 != 0 or self.mma_tiler_mn[1] != 256, "gate_then_up GLU requires N divisible by 256 and tile_N=256")
             self._not_implemented_error_if(self.b_major != "k" or self.act_func != "swiglu", "gate_then_up GLU requires K-major weights and swiglu")
             self._not_implemented_error_if(

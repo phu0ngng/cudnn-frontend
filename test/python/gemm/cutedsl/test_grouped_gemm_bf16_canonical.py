@@ -194,6 +194,47 @@ def test_class_api_rejects_layout_mismatch():
         api.execute(a_tensor=problem["a"], **kwargs)
 
 
+CAPACITY_PROBE = """
+import json
+import cutlass
+from cudnn.gemm.cutedsl.grouped.dglu.moe_grouped_gemm_dglu_dbias import MoEGroupedGemmDgluDbiasBf16Kernel
+from cudnn.gemm.cutedsl.grouped.glu.moe_grouped_gemm_glu_bias import MoEGroupedGemmGluBiasBf16Kernel
+from cudnn.gemm.cutedsl.grouped.unfused.moe_grouped_gemm import MoEGroupedGemmBf16Kernel
+from cudnn.gemm.cutedsl.grouped.wgrad.moe_grouped_gemm_wgrad import MoEGroupedGemmWgradBF16Kernel
+
+common = dict(acc_dtype=cutlass.Float32, use_2cta_instrs=True, mma_tiler_mn=(256, 256), cluster_shape_mn=(2, 1), expert_cnt=2)
+print(json.dumps({
+    "gemm": MoEGroupedGemmBf16Kernel(**common, vectorized_f32=False, generate_c=True, enable_bias=False).num_smem_capacity,
+    "glu": MoEGroupedGemmGluBiasBf16Kernel(**common, vectorized_f32=False).num_smem_capacity,
+    "dglu": MoEGroupedGemmDgluDbiasBf16Kernel(**common, vectorized_f32=False).num_smem_capacity,
+    "wgrad": MoEGroupedGemmWgradBF16Kernel(**common).smem_capacity,
+}))
+"""
+
+
+@pytest.mark.parametrize("arch", ["sm_100a", "sm_103a", "sm_107a"])
+def test_kernels_size_shared_memory_for_the_compile_target(arch):
+    """The BF16 kernels take the shared memory of the DSL compile target (SM107: 334848 B), not of the device.
+
+    Each target is constructed in its own process; nothing is compiled or launched."""
+    import json
+    import os
+    import subprocess
+    import sys
+
+    from cudnn._cutlass_compat import get_smem_capacity_in_bytes
+    from cudnn.frost.buffers import cutedsl_arch_requirement_error
+
+    if arch == "sm_107a" and cutedsl_arch_requirement_error((10, 7)):
+        pytest.skip(cutedsl_arch_requirement_error((10, 7)))
+    env = dict(os.environ, CUTE_DSL_ARCH=arch, PYTHONPATH=os.pathsep.join(sys.path))
+    proc = subprocess.run([sys.executable, "-c", CAPACITY_PROBE], env=env, capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr[-4000:]
+    capacities = json.loads(proc.stdout.strip().splitlines()[-1])
+    expected = get_smem_capacity_in_bytes(arch[: -len("a")])
+    assert capacities == dict.fromkeys(("gemm", "glu", "dglu", "wgrad"), expected)
+
+
 BARRIER_PROBE = """
 import collections
 import json
@@ -204,10 +245,15 @@ import cutlass.cute as cute
 import torch
 from cutlass.cute.runtime import from_dlpack, make_fake_stream
 
+import cudnn
 from cudnn.gemm.cutedsl.grouped.wgrad.moe_grouped_gemm_wgrad_wide import MoEGroupedGemmWgradWideBF16Kernel
+from gemm.cutedsl import _streaming_signal as ss
+from gemm.cutedsl.test_grouped_gemm_bf16_utils import make_grouped_gemm_bf16_problem
+from gemm.cutedsl.test_grouped_gemm_dglu_bf16_utils import make_grouped_gemm_dglu_bf16_problem
+from gemm.cutedsl.test_grouped_gemm_glu_bf16_utils import make_grouped_gemm_glu_bf16_problem
 from gemm.cutedsl.test_grouped_gemm_wgrad_bf16_utils import make_grouped_gemm_wgrad_bf16_problem
 
-operation = sys.argv[1]
+operation, glu_layout = sys.argv[1:]
 found = {"aligned": collections.Counter(), "unaligned": collections.Counter()}
 compile_ = cute.compile
 
@@ -223,7 +269,63 @@ def count_barriers(*args, **kwargs):
 
 
 cute.compile = count_barriers
-if operation in ("wgrad_wide_counter", "wgrad_wide_counter_pdl"):
+if operation == "glu":
+    p = make_grouped_gemm_glu_bf16_problem()
+    cudnn.grouped_gemm_glu_wrapper_sm100(
+        a_tensor=p["a"].squeeze(-1),
+        sfa_tensor=None,
+        padded_offsets=p["offsets"],
+        alpha_tensor=p["alpha"],
+        b_tensor=p["b_reference"],
+        prob_tensor=p["prob"].view(-1),
+        c_dtype=torch.bfloat16,
+        d_dtype=torch.bfloat16,
+        generate_c=True,
+        glu_layout=glu_layout,
+    )
+elif operation == "dglu":
+    p = make_grouped_gemm_dglu_bf16_problem()
+    cudnn.grouped_gemm_dglu_wrapper_sm100(
+        a_tensor=p["a"].squeeze(-1),
+        c_tensor=p["c"].squeeze(-1),
+        sfa_tensor=None,
+        padded_offsets=p["offsets"],
+        alpha_tensor=p["alpha"],
+        beta_tensor=p["beta"],
+        prob_tensor=p["prob"].view(-1),
+        dprob_tensor=torch.zeros_like(p["prob"].view(-1)),
+        b_tensor=p["b_reference"],
+        b_major="k",
+        d_dtype=torch.bfloat16,
+        glu_layout=glu_layout,
+    )
+elif operation == "gemm":
+    p = make_grouped_gemm_bf16_problem()
+    cudnn.grouped_gemm_wrapper_sm100(
+        a_tensor=p["a"].squeeze(-1),
+        padded_offsets=p["offsets"],
+        alpha_tensor=p["alpha"],
+        b_tensor=p["b_storage"],
+        prob_tensor=p["prob"].view(-1),
+        c_dtype=torch.bfloat16,
+        d_dtype=torch.bfloat16,
+        generate_c=True,
+    )
+elif operation == "wgrad":
+    p = make_grouped_gemm_wgrad_bf16_problem()
+    cudnn.grouped_gemm_wgrad_wrapper_sm100(
+        a_tensor=p["a"],
+        b_tensor=p["b"],
+        sfa_tensor=None,
+        sfb_tensor=None,
+        offsets_tensor=p["offsets"],
+        output_mode="dense",
+        acc_dtype=torch.float32,
+        wgrad_dtype=p["output_dtype"],
+        mma_tiler_mn=(128, 128),
+        cluster_shape_mn=(1, 1),
+    )
+elif operation in ("wgrad_wide_counter", "wgrad_wide_counter_pdl"):
     # The wide kernel claiming from a caller's scheduler_counter, as launches that split one wgrad do.
     p = make_grouped_gemm_wgrad_bf16_problem(m=256, n=512)
     kernel = MoEGroupedGemmWgradWideBF16Kernel(expert_cnt=p["experts"], atomic_counter_claim=True, use_pdl=operation.endswith("_pdl"))
@@ -246,18 +348,34 @@ if operation in ("wgrad_wide_counter", "wgrad_wide_counter_pdl"):
         operand(counter, 4),
         options="--enable-tvm-ffi",
     )
+else:
+    glu = operation == "glu_signal"
+    p = ss.make_problem([700, 0, 256, 1], 1024 if glu else 512, 512)
+    kernel = ss.make_kernel(glu, 4, use_dynamic_sched=True, streaming_signal_capacity=p["rows"] // ss.ROWS_ALIGNMENT)
+    ss.compile_once(kernel, p, glu, ss.new_buffers(kernel, p, glu))
 print(json.dumps(found))
 """
 
 # Named barriers each kernel reaches only from warp-role branches: {barrier id: participating threads}.
 ROLE_BARRIERS = {
+    "glu": {2: 128, 3: 160, 4: 32},
+    "dglu": {2: 128, 3: 160, 4: 32},
+    "gemm": {2: 128, 3: 160, 4: 32},
+    "wgrad": {1: 128, 2: 160},
+    # The streaming signal scheduler's batch opener adds barrier 9 on the scheduler warp.
+    "gemm_signal": {2: 128, 3: 160, 4: 32, 9: 32},
+    "glu_signal": {2: 128, 3: 160, 4: 32, 9: 32},
     "wgrad_wide_counter": {1: 256, 2: 288},
     "wgrad_wide_counter_pdl": {1: 256, 2: 288},
 }
 
 
-@pytest.mark.parametrize("operation", ["wgrad_wide_counter", "wgrad_wide_counter_pdl"])
-def test_warp_role_barriers_are_subset_barriers(operation, tmp_path):
+@pytest.mark.parametrize(
+    "operation, glu_layout",
+    [("glu", "interleaved_32"), ("glu", "gate_then_up"), ("dglu", "interleaved_32"), ("dglu", "gate_then_up")]
+    + [(operation, "interleaved_32") for operation in ("gemm", "wgrad", "gemm_signal", "glu_signal", "wgrad_wide_counter", "wgrad_wide_counter_pdl")],
+)
+def test_warp_role_barriers_are_subset_barriers(operation, glu_layout, tmp_path):
     """A named barrier reached from a warp-role branch is the unaligned ``barrier.sync``; the aligned ``bar.sync``
     appears only for the whole CTA.
 
@@ -275,7 +393,7 @@ def test_warp_role_barriers_are_subset_barriers(operation, tmp_path):
         CUTE_DSL_DUMP_DIR=str(tmp_path),
         PYTHONPATH=os.pathsep.join(sys.path),
     )
-    proc = subprocess.run([sys.executable, "-c", BARRIER_PROBE, operation], env=env, capture_output=True, text=True)
+    proc = subprocess.run([sys.executable, "-c", BARRIER_PROBE, operation, glu_layout], env=env, capture_output=True, text=True)
     assert proc.returncode == 0, proc.stderr[-4000:]
     found = json.loads(proc.stdout.strip().splitlines()[-1])
     cta_threads = found["cta_threads"]
