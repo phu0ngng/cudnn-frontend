@@ -4315,6 +4315,19 @@ python -m pytest gemm/cutedsl/test_grouped_gemm_blockscaled_streaming_signal_det
 python -m pytest gemm/cutedsl/test_grouped_gemm_blockscaled_streaming_signal.py -m "L0 or L1" -q -rs
 ```
 
+The kernel-level harness,
+`test_grouped_gemm_blockscaled_streaming_signal_kernels_determinism.py` and
+`test_grouped_gemm_blockscaled_streaming_signal_kernels.py`, runs the same cases on the kernel classes, and on SM107 the quant,
+GLU and MXFP8 dGLU cases run the Rubin twins (stock SFA or compact SFA rows). The Rubin dGLU's atomic dprob is compared
+within 8 FP32 eps of max |dprob|. Measured on NVIDIA VR NVL72 (cc 10.7), PyTorch 2.15.0a0, CUDA 13.5, CuTe DSL 4.8.0
+(2026-12-03): both files at `-m "L0 or L1"`, **110 passed** (67 + 43), 0 skipped, the `N_CHUNK` cases on the Rubin quant
+kernel included. From `test/python`:
+
+```bash
+python -m pytest gemm/cutedsl/test_grouped_gemm_blockscaled_streaming_signal_kernels_determinism.py -m L0 -q -rs
+python -m pytest gemm/cutedsl/test_grouped_gemm_blockscaled_streaming_signal_kernels.py -m "L0 or L1" -q -rs
+```
+
 ### SM90 grouped GEMM streaming signal - H100, 2026-12-03
 
 `gemm/cutedsl/test_grouped_gemm_sm90_streaming_signal_determinism.py` covers the streaming input signal of the SM90 BF16
