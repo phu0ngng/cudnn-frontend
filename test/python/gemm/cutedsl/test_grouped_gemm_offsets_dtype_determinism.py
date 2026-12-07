@@ -7,8 +7,9 @@ The kernels narrow int64 ``padded_offsets`` / ``offsets_tensor`` to Int32 where 
 and the math are those of int32 offsets. Every output of an int64 call must replay bitwise on fresh outputs and equal
 the int32 call's raw bytes on the same operands.
 
-Directions: fprop (BF16 and MXFP8 unfused and GLU, MXFP8 quant) and bprop (BF16 and MXFP8 dGLU and wgrad, SM90 BF16
-wgrad through cudnn.ops.grouped_gemm_wgrad_backward). Each case runs on its own architecture and skips elsewhere. Outputs
+Directions: fprop (BF16 and MXFP8 unfused and GLU, MXFP8 quant, SM90 BF16 unfused) and bprop (BF16 and MXFP8 dGLU and
+wgrad, SM90 BF16 dgrad, SM90 BF16 wgrad through cudnn.ops.grouped_gemm_wgrad_backward). Each case runs on its own
+architecture and skips elsewhere. Outputs
 accumulated with atomics (the BF16 dGLU dprob without ``deterministic``, the dGLU dbias) are compared numerically.
 Batch invariance is that of the int32 path: the offsets dtype does not change which tiles run or how they reduce.
 """
@@ -50,6 +51,16 @@ def require_bf16_device():
         pytest.skip("SM100 is required")
 
 
+def sm90_case(direction):
+    """An SM90 BF16 problem (test_grouped_gemm_sm90) whose wrapper call returns C and D."""
+    from gemm.cutedsl.test_grouped_gemm_sm90 import make_problem, run
+
+    def make():
+        return make_problem((256, 0, 768, 512), n=1024, k=512, direction=direction)
+
+    return make, lambda problem, layout: run(problem)
+
+
 #: BF16 wrappers: (problem, call(problem, "legacy")), outputs compared bitwise and numerically.
 BF16 = {
     "fprop-bf16-unfused": (make_grouped_gemm_bf16_problem, gemm_call, ("c_tensor", "d_tensor"), ()),
@@ -81,8 +92,10 @@ def sm90_wgrad_case(n):
     return make, call
 
 
-#: SM90 BF16 calls: (problem, call), dW compared bitwise.
+#: SM90 BF16 calls: (problem, call), C and D (forward, dgrad) or dW (wgrad) compared bitwise.
 SM90 = {
+    "fprop-bf16-sm90": (*sm90_case("fwd"), ("c_tensor", "d_tensor"), ()),
+    "bprop-bf16-sm90-dgrad": (*sm90_case("dgrad"), ("c_tensor", "d_tensor"), ()),
     "bprop-bf16-sm90-wgrad": (*sm90_wgrad_case(384), ("wgrad_tensor",), ()),
     "bprop-bf16-sm90-wgrad-pingpong": (*sm90_wgrad_case(2304), ("wgrad_tensor",), ()),
 }

@@ -326,12 +326,6 @@ elif operation == "wgrad":
         mma_tiler_mn=(128, 128),
         cluster_shape_mn=(1, 1),
     )
-elif operation == "dglu_signal":
-    # The BF16 dGLU's input signal through the wrapper, every M tile ready (the wrapper builds the kernel).
-    from gemm.cutedsl import _streaming_signal_blockscaled as bs
-
-    p = bs.make_problem("dglu_bf16", [700, 0, 256, 1])
-    bs.Gemm("dglu_bf16", 4, **bs.variant_options("dglu_bf16", p, "signal"))(p)
 elif operation.startswith("wgrad_sm90"):
     # Compiled for sm_90a (CUTE_DSL_ARCH) on this host: the device reads as SM90 with an H100's resident clusters, and
     # nothing is launched.
@@ -349,6 +343,75 @@ elif operation.startswith("wgrad_sm90"):
     )
     assert op.check_support()
     op.compile()
+elif operation.startswith("sm90_"):
+    # The SM90 kernel with the input signal, built by the private SM90 class behind its cudnn.ops function and compiled
+    # for sm_90a (CUTE_DSL_ARCH) from CPU samples: the device is reported as SM90 with 132 SMs and nothing runs.
+    import cutlass
+
+    cutlass.utils.HardwareInfo.__init__ = lambda self, *args, **kwargs: None
+    cutlass.utils.HardwareInfo.get_max_active_clusters = lambda self, cluster_size: 132 // cluster_size
+    from cudnn.gemm.cutedsl.grouped.dglu import _bf16_api as dglu_bf16
+    from cudnn.gemm.cutedsl.grouped.dglu.api import _GroupedGemmDgluSm90
+    from cudnn.gemm.cutedsl.grouped.glu import _bf16_api as glu_bf16
+    from cudnn.gemm.cutedsl.grouped.glu.api import _GroupedGemmGluSm90
+    from cudnn.gemm.cutedsl.grouped.unfused import _bf16_api as unfused_bf16
+    from cudnn.gemm.cutedsl.grouped.unfused.api import _GroupedGemmSm90
+
+    def host_workspace(framework, nbytes, device):
+        raw = torch.empty(max(int(nbytes), 1) + 128, dtype=torch.uint8)
+        start = (-raw.data_ptr()) % 128
+        return raw[start : start + max(int(nbytes), 1)]
+
+    for module in (unfused_bf16, glu_bf16, dglu_bf16):
+        module.get_compute_capability = lambda *args, **kwargs: (9, 0)
+        module.cuda_is_available = lambda: True
+        if hasattr(module, "allocate_byte_workspace"):
+            module.allocate_byte_workspace = host_workspace
+    m, k, n, experts = 1024, 512, 512, 4
+    a, prob = torch.zeros(m, k, dtype=torch.bfloat16), torch.ones(m)
+    offsets, alpha = torch.arange(1, experts + 1, dtype=torch.int32) * 256, torch.ones(experts)
+    common = dict(sample_a=a, sample_padded_offsets=offsets, sample_alpha=alpha, sample_prob=prob, mma_tiler_mn=(128, 256))
+    common.update(cluster_shape_mn=(2, 1), use_dynamic_sched=True, streaming_signal_capacity=m // 256)
+    if operation == "sm90_gemm_signal":
+        c = torch.zeros(m, n, dtype=torch.bfloat16)
+        op = _GroupedGemmSm90(sample_c=c, sample_d=c.clone(), sample_b=torch.zeros(experts, n, k, dtype=torch.bfloat16), generate_c=True, **common)
+    elif operation == "sm90_glu_signal":
+        c, d = torch.zeros(m, 2 * n, dtype=torch.bfloat16), torch.zeros(m, n, dtype=torch.bfloat16)
+        op = _GroupedGemmGluSm90(
+            sample_c=c,
+            sample_d=d,
+            sample_sfa=None,
+            sample_d_col=None,
+            sample_b=torch.zeros(experts, 2 * n, k, dtype=torch.bfloat16),
+            sample_sfb=None,
+            sample_bias=None,
+            sample_sfd_row=None,
+            sample_sfd_col=None,
+            sample_amax=None,
+            sample_norm_const=None,
+            generate_c=True,
+            **common,
+        )
+    else:
+        c, d = torch.zeros(m, 2 * n, dtype=torch.bfloat16), torch.zeros(m, 2 * n, dtype=torch.bfloat16)
+        op = _GroupedGemmDgluSm90(
+            sample_c=c,
+            sample_d_row=d,
+            sample_d_col=None,
+            sample_sfa=None,
+            sample_beta=torch.ones(experts),
+            sample_dprob=torch.zeros(m, 1, 1),
+            sample_b=torch.zeros(experts, n, k, dtype=torch.bfloat16),
+            **common,
+        )
+    assert op.check_support()
+    op.compile()
+elif operation == "dglu_signal":
+    # The BF16 dGLU's input signal through the wrapper, every M tile ready (the wrapper builds the kernel).
+    from gemm.cutedsl import _streaming_signal_blockscaled as bs
+
+    p = bs.make_problem("dglu_bf16", [700, 0, 256, 1])
+    bs.Gemm("dglu_bf16", 4, **bs.variant_options("dglu_bf16", p, "signal"))(p)
 elif operation in ("wgrad_wide_counter", "wgrad_wide_counter_pdl", "wgrad_ready_signal"):
     p = make_grouped_gemm_wgrad_bf16_problem(m=256, n=512)
     if operation == "wgrad_ready_signal":
@@ -396,12 +459,17 @@ ROLE_BARRIERS = {
     # The streaming signal scheduler's batch opener adds barrier 9 on the scheduler warp.
     "gemm_signal": {2: 128, 3: 160, 4: 32, 9: 32},
     "glu_signal": {2: 128, 3: 160, 4: 32, 9: 32},
-    "dglu_signal": {2: 128, 3: 160, 4: 32, 9: 32},
     # SM90 wgrad (sm_90a): the scheduler warp's barrier and the MMA warp groups' epilogue barrier; pingpong picks each
     # group's epilogue (128 threads) and math / epilogue order barriers (both groups, 256 threads) by its warp group
     # index, so their ids are runtime values.
     "wgrad_sm90_cooperative": {3: 32, 2: 256},
     "wgrad_sm90_pingpong": {3: 32, "runtime": (128, 256)},
+    "dglu_signal": {2: 128, 3: 160, 4: 32, 9: 32},
+    # SM90, cooperative schedule: the epilogue barrier of both MMA warp groups (2) and the scheduler warp's (4), plus the
+    # batch opener's 9.
+    "sm90_gemm_signal": {2: 256, 4: 32, 9: 32},
+    "sm90_glu_signal": {2: 256, 4: 32, 9: 32},
+    "sm90_dglu_signal": {2: 256, 4: 32, 9: 32},
     "wgrad_wide_counter": {1: 256, 2: 288},
     "wgrad_wide_counter_pdl": {1: 256, 2: 288},
     # The readiness wait adds no named barrier.
@@ -422,6 +490,9 @@ ROLE_BARRIERS = {
             "dglu_signal",
             "wgrad_sm90_cooperative",
             "wgrad_sm90_pingpong",
+            "sm90_gemm_signal",
+            "sm90_glu_signal",
+            "sm90_dglu_signal",
             "wgrad_wide_counter",
             "wgrad_wide_counter_pdl",
             "wgrad_ready_signal",
@@ -448,6 +519,8 @@ def test_warp_role_barriers_are_subset_barriers(operation, glu_layout, tmp_path)
         PYTHONPATH=os.pathsep.join(sys.path),
         **sm90,
     )
+    if operation.startswith("sm90_"):
+        env.update(CUTE_DSL_ARCH="sm_90a", CUDA_VISIBLE_DEVICES="")
     proc = subprocess.run([sys.executable, "-c", BARRIER_PROBE, operation, glu_layout], env=env, capture_output=True, text=True)
     assert proc.returncode == 0, proc.stderr[-4000:]
     found = json.loads(proc.stdout.strip().splitlines()[-1])
