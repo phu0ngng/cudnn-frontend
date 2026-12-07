@@ -19,7 +19,7 @@ The signal workspace is caller-owned: sized by ``streaming_signal_workspace_offs
 import pytest
 import torch
 
-from gemm.cutedsl._streaming_signal import BIG_EXPERT, MANY_EXPERTS_64, ROWS_ALIGNMENT
+from gemm.cutedsl._streaming_signal import BIG_EXPERT, MANY_EXPERTS_64, ROWS_ALIGNMENT, as_mkl, frozen, spin_before_pdl_launch
 from gemm.cutedsl._streaming_signal import make_problem as make_base_problem
 from gemm.cutedsl._streaming_signal_blockscaled import ATOMIC_DPROB_TOLERANCE, cluster_cap, cu_stream, raw
 
@@ -75,8 +75,9 @@ def kernel_class(kind):
     return cls
 
 
-def make_kernel(kind, experts, schedule="cooperative", **options):
-    """A kernel object (constructor checks only; the GEMMs run through ``Gemm``), cluster (2, 1)."""
+def make_kernel(kind, experts, schedule="cooperative", cluster=(2, 1), **options):
+    """A kernel object (constructor checks, and the plain kernel's N_CHUNK publisher run through ``Launcher``; the other
+    GEMMs run through ``Gemm``), cluster ``cluster``."""
     import cutlass
     from cudnn.gemm.cutedsl.grouped.moe_utils import MoEWeightMode
 
@@ -85,7 +86,7 @@ def make_kernel(kind, experts, schedule="cooperative", **options):
         acc_dtype=cutlass.Float32,
         use_2cta_instrs=False,
         mma_tiler_mn=tile,
-        cluster_shape_mn=(2, 1),
+        cluster_shape_mn=cluster,
         vectorized_f32=False,
         expert_cnt=experts,
         weight_mode=MoEWeightMode.DENSE,
@@ -93,11 +94,18 @@ def make_kernel(kind, experts, schedule="cooperative", **options):
     )
     if kind == "dglu":
         assert not pingpong, "the SM90 dGLU has the cooperative schedule only"
-        return kernel_class(kind)(**{**common, "act_func": "dswiglu", "deterministic": True, **options})
-    extra = dict(generate_c=True, enable_bias=False, pingpong=pingpong)
-    if kind == "glu":
-        extra["act_func"] = "swiglu"
-    return kernel_class(kind)(**{**common, **extra, **options})
+        kernel = kernel_class(kind)(**{**common, "act_func": "dswiglu", "deterministic": True, **options})
+    else:
+        extra = dict(generate_c=True, enable_bias=False, pingpong=pingpong)
+        if kind == "glu":
+            extra["act_func"] = "swiglu"
+        kernel = kernel_class(kind)(**{**common, **extra, **options})
+    # Every constructor argument, so a compile is reused only for an identically built kernel.
+    kernel.test_kind = kind
+    kernel.test_compile_key = (kind, schedule, frozen({**common, **options}))
+    # The N_CHUNK config, where the shared chunk helpers (``chunk_signal``) read it.
+    kernel.notify = options.get("streaming_output_notify")
+    return kernel
 
 
 def signal_options(kind, capacity, variant):
@@ -111,14 +119,30 @@ def signal_options(kind, capacity, variant):
     return options
 
 
+def notify_options(n, chunk, clusters_beside_consumer=1, caller_reset=False):
+    """The N_CHUNK publisher over D's ``n`` columns in chunks of ``chunk``, which lets its consumer launch at its entry."""
+    from cudnn.gemm.cutedsl.grouped.moe_streaming_output_chunk_tile_scheduler import (
+        StreamingOutputNotifyConfig,
+        StreamingOutputNotifyMode,
+        streaming_output_notify_capacity,
+    )
+
+    capacity = streaming_output_notify_capacity(chunk, n)
+    notify = StreamingOutputNotifyConfig(
+        StreamingOutputNotifyMode.N_CHUNK, chunk, capacity, caller_reset=caller_reset, clusters_beside_consumer=clusters_beside_consumer
+    )
+    return dict(streaming_output_notify=notify, launch_pdl_dependents_at_entry=True)
+
+
 def gemm_n(kind):
     """The GEMM N: B's rows per expert."""
     return 2 * FFN if kind == "glu" else FFN
 
 
-def make_problem(kind, tokens_per_expert, seed=0, rows=None):
-    """Expert-major rows padded to ROWS_ALIGNMENT (padding rows hold data too); the dGLU also gets C and beta."""
-    problem = make_base_problem(tokens_per_expert, gemm_n(kind), HIDDEN, seed=seed, rows=rows)
+def make_problem(kind, tokens_per_expert, seed=0, rows=None, n=None):
+    """Expert-major rows padded to ROWS_ALIGNMENT (padding rows hold data too); the dGLU also gets C and beta.  ``n``
+    overrides the GEMM N of the plain kernel."""
+    problem = make_base_problem(tokens_per_expert, n or gemm_n(kind), HIDDEN, seed=seed, rows=rows)
     if kind == "dglu":
         generator = torch.Generator(device="cuda").manual_seed(seed + 1000)
         experts = len(tokens_per_expert)
@@ -142,6 +166,112 @@ def aligned_offsets(problem):
     layout's start) in its own allocation, because the functions compile ``padded_offsets`` 16-byte aligned (only
     ``device_layout`` takes the 4-byte aligned view)."""
     return problem["offsets"].clone()
+
+
+def dprob_slots():
+    """The dGLU's dprob slots per row: one per 256-column N tile of FFN."""
+    return -(-FFN // SCHEDULES["cooperative"][0][1])
+
+
+def new_buffers(kernel, problem):
+    """The kernel's outputs, poisoned (NaN; dprob slots 0, as the kernel adds into them), and a zeroed workspace."""
+    rows, kind = problem["rows"], problem["kind"]
+    workspace = torch.zeros(max(kernel.get_workspace_bytes(), 1), device="cuda", dtype=torch.uint8)
+    if kind == "dglu":
+        d = torch.full((rows, 2 * FFN), float("nan"), device="cuda", dtype=torch.bfloat16)
+        dprob = torch.zeros((rows, dprob_slots(), 1), device="cuda", dtype=torch.float32)
+        return {"d": d, "dprob": dprob, "workspace": workspace}
+    n = problem["n"]
+    c = torch.full((rows, n), float("nan"), device="cuda", dtype=torch.bfloat16)
+    d = torch.full((rows, n // 2 if kind == "glu" else n), float("nan"), device="cuda", dtype=torch.bfloat16)
+    return {"c": c, "d": d, "workspace": workspace}
+
+
+def outputs(problem, buffers):
+    """Every output over the experts' rows (rows past the last expert are not written)."""
+    rows = valid_rows(problem)
+    names = ("d", "dprob") if problem["kind"] == "dglu" else ("c", "d")
+    return {name: buffers[name][:rows] for name in names}
+
+
+def kernel_args(problem, buffers):
+    """The kernel's arguments; index 5 (the B major mode) is a compile-time constant, not passed at launch."""
+    import cutlass
+    from cutlass.cute.nvgpu import OperandMajorMode
+    from cutlass.cute.runtime import from_dlpack
+
+    def tensor(x):
+        return from_dlpack(x, assumed_align=16)
+
+    n, k = problem["n"], problem["k"]
+    head = [
+        tensor(as_mkl(problem["a"])),
+        tensor(problem["b"].permute(1, 2, 0)),
+        cutlass.Int32(n),
+        cutlass.Int32(k),
+        cutlass.Int64(k),
+        OperandMajorMode.K,
+        from_dlpack(buffers["workspace"], assumed_align=128).iterator,
+    ]
+    offsets = from_dlpack(problem["offsets"], assumed_align=4)
+    if problem["kind"] == "dglu":
+        tail = [tensor(as_mkl(problem["c"])), tensor(as_mkl(buffers["d"])), offsets, tensor(problem["alpha"]), tensor(problem["beta"])]
+        return head + tail + [tensor(problem["prob"]), from_dlpack(buffers["dprob"], assumed_align=4), cutlass.Float32(0.0), None]
+    tail = [tensor(as_mkl(buffers["c"])), tensor(as_mkl(buffers["d"])), offsets, tensor(problem["alpha"])]
+    prob = tensor(problem["prob"])
+    return head + tail + ([prob, None] if problem["kind"] == "glu" else [None, prob])
+
+
+def launch_args(args):
+    return [x for i, x in enumerate(args) if i != 5]
+
+
+# One compile per (kernel construction, argument layout, max_active_clusters) in this process.
+COMPILED = {}
+
+
+def compile_once(kernel, problem, buffers, max_active_clusters=None):
+    import cuda.bindings.driver as cuda
+    import cutlass.cute as cute
+    from cutlass.utils import HardwareInfo
+
+    if max_active_clusters is None:
+        max_active_clusters = HardwareInfo().get_max_active_clusters(2)
+    tensors = [problem["a"], problem["b"], problem["offsets"], problem["alpha"], problem["prob"]] + list(buffers.values())
+    tensors += [problem[name] for name in ("c", "beta") if problem["kind"] == "dglu"]
+    key = (kernel.test_compile_key, max_active_clusters, tuple((tuple(x.shape), tuple(x.stride()), str(x.dtype)) for x in tensors))
+    compiled = COMPILED.get(key)
+    if compiled is None:
+        stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+        compiled = COMPILED[key] = cute.compile(kernel, *kernel_args(problem, buffers), max_active_clusters, stream)
+    return compiled
+
+
+class Launcher:
+    """One compile of ``kernel`` for a problem shape, launched any number of times on fresh poisoned buffers."""
+
+    def __init__(self, kernel, problem, max_active_clusters=None):
+        self.kernel = kernel
+        self._compiled = compile_once(kernel, problem, self.buffers(problem), max_active_clusters)
+
+    def buffers(self, problem):
+        return new_buffers(self.kernel, problem)
+
+    def launch(self, problem, buffers, stream=None):
+        """Enqueue the GEMM on ``stream`` (default: current) over ``buffers``."""
+        import cuda.bindings.driver as cuda
+
+        stream = stream or torch.cuda.current_stream()
+        spin_before_pdl_launch(self.kernel, stream)
+        self._compiled(*launch_args(kernel_args(problem, buffers)), cuda.CUstream(stream.cuda_stream))
+
+    def __call__(self, problem, prepare_workspace=None):
+        """Fresh buffers, ``prepare_workspace(workspace)``, one launch; returns the outputs over the experts' rows."""
+        buffers = self.buffers(problem)
+        if prepare_workspace is not None:
+            prepare_workspace(buffers["workspace"])
+        self.launch(problem, buffers)
+        return outputs(problem, buffers)
 
 
 class Gemm:

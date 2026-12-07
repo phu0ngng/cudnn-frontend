@@ -1,13 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Bitwise determinism of the streaming input signal of the SM90 BF16 grouped GEMM kernels (plain and GLU forward,
-cooperative and pingpong; dGLU backward with ``deterministic=True``, cooperative), through
-``cudnn.ops.grouped_gemm_forward``, ``cudnn.ops.grouped_gemm_glu_forward`` and ``cudnn.ops.grouped_gemm_dglu_backward``.
+"""Bitwise determinism of the streaming signal options of the SM90 BF16 grouped GEMM kernels: the input signal on the
+plain and GLU forward (cooperative and pingpong) and the dGLU backward (``deterministic=True``, cooperative), through
+``cudnn.ops.grouped_gemm_forward``, ``cudnn.ops.grouped_gemm_glu_forward`` and ``cudnn.ops.grouped_gemm_dglu_backward``;
+N_CHUNK output notify on the plain kernel (cooperative and pingpong).
 
-``streaming_signal_capacity`` (with or without ``device_layout`` and PDL) changes which cluster runs
-a tile and when, never the tile math, so every output must be raw-byte equal across replays, producer release orders,
-neighboring experts and the stock dynamic scheduler.
+``streaming_signal_capacity`` (with or without ``device_layout`` and PDL) and ``streaming_output_notify`` change which
+cluster runs a tile and when, never the tile math, so every output must be raw-byte equal across replays, producer
+release orders, neighboring experts, chunk sizes and the stock dynamic scheduler.
 
 Directions: forward (plain, GLU) and backward (dGLU: D and dprob, reduced from the per-N-tile slots).  The dGLU with
 ``use_pdl`` rejects deterministic dprob: its dprob is accumulated atomically, so it is left out of the byte comparison
@@ -24,7 +25,7 @@ from determinism_utils import assert_bitwise, assert_replays, snapshot
 from gemm.cutedsl import _streaming_signal_sm90 as sig
 from gemm.cutedsl._streaming_signal import ROWS_ALIGNMENT, padded
 from gemm.cutedsl._streaming_signal_sm90 import require_sm90  # noqa: F401  (autouse fixture)
-from gemm.cutedsl._streaming_signal_sm90 import Gemm, assert_same_bytes, capacity_of, exact, levels, make_problem, signal_options
+from gemm.cutedsl._streaming_signal_sm90 import Gemm, Launcher, assert_same_bytes, capacity_of, exact, levels, make_kernel, make_problem, signal_options
 
 REPLAYS = 3
 
@@ -144,8 +145,13 @@ def pack(kind, bank, packing):
     return problem, target_rows
 
 
+# N_CHUNK over the plain kernel's N = 512: chunk 256 (two whole chunks) at CTA tile N 256, chunk 384 (a partial second
+# chunk) at pingpong's 192.
+NOTIFY_CHUNK = {"cooperative": 256, "pingpong": 384}
 BATCH_CASES = [(kind, schedule, mode) for kind, schedule in sig.KIND_SCHEDULES for mode in ("signal", "signal_layout_pdl")]
+BATCH_CASES += [("plain", schedule, "n_chunk") for schedule in sig.SCHEDULES]
 BATCH_L0 = {("plain", "cooperative", "signal"), ("glu", "pingpong", "signal_layout_pdl"), ("dglu", "cooperative", "signal")}
+BATCH_L0 |= {("plain", "cooperative", "n_chunk"), ("plain", "pingpong", "n_chunk")}
 
 
 @pytest.mark.parametrize("kind, schedule, mode", levels(BATCH_CASES, BATCH_L0, case_id))
@@ -155,11 +161,81 @@ def test_target_expert_batch_invariance(kind, schedule, mode):
     bank = expert_bank(kind)
     problems = {name: pack(kind, bank, packing) for name, packing in PACKINGS.items()}
     alone, alone_rows = problems["alone"]
-    stock = Gemm(kind, SLOTS, schedule)(alone)
-    gemm = Gemm(kind, SLOTS, schedule, **signal_options(kind, BATCH_CAPACITY, mode))
-    expected = snapshot({name: value[alone_rows[0]] for name, value in exact(gemm, stock).items()})
+    if mode == "n_chunk":
+        # N_CHUNK is an option of the plain kernel, run through Launcher.
+        stock = Launcher(make_kernel(kind, SLOTS, schedule), alone)(alone)
+        expected = snapshot({name: value[alone_rows[0]] for name, value in stock.items()})
+        run = Launcher(make_kernel(kind, SLOTS, schedule, **sig.notify_options(sig.FFN, NOTIFY_CHUNK[schedule])), alone)
+        gemm = None
+    else:
+        stock = Gemm(kind, SLOTS, schedule)(alone)
+        gemm = Gemm(kind, SLOTS, schedule, **signal_options(kind, BATCH_CAPACITY, mode))
+        expected = snapshot({name: value[alone_rows[0]] for name, value in exact(gemm, stock).items()})
+        run = gemm
     for name, (problem, target_rows) in problems.items():
-        out = gemm(problem)
+        out = run(problem)
         for copy, rows in enumerate(target_rows):
-            got = snapshot({key: value[rows] for key, value in exact(gemm, out).items()})
+            got = snapshot({key: value[rows] for key, value in (out if gemm is None else exact(gemm, out)).items()})
             assert_bitwise(got, expected, f"target in {name} (copy {copy})")
+
+
+NOTIFY_REPLAY_CASES = [(schedule, routing) for schedule in sig.SCHEDULES for routing in ("big_expert", "many_experts_64")]
+NOTIFY_REPLAY_L0 = {("cooperative", "many_experts_64"), ("pingpong", "big_expert")}
+
+
+@pytest.mark.parametrize("schedule, routing", levels(NOTIFY_REPLAY_CASES, NOTIFY_REPLAY_L0, lambda schedule, routing: f"fprop-bf16-plain-{schedule}-{routing}"))
+def test_output_notify_replays_match_dynamic(schedule, routing):
+    """N_CHUNK replays on fresh buffers give the same bytes, which equal the stock scheduler's whether the extra clusters
+    stop early (one cluster beside the consumer) or never stop."""
+    tokens = sig.ROUTINGS[routing]
+    problem = make_problem("plain", tokens, seed=len(routing))
+    expected = snapshot(Launcher(make_kernel("plain", len(tokens), schedule), problem)(problem))
+    for clusters_beside_consumer in (1, 1000):
+        kernel = make_kernel("plain", len(tokens), schedule, **sig.notify_options(sig.FFN, NOTIFY_CHUNK[schedule], clusters_beside_consumer))
+        launcher = Launcher(kernel, problem)
+        replayed = assert_replays(lambda: launcher(problem), repeats=REPLAYS)
+        assert_bitwise(replayed, expected, f"N_CHUNK, {clusters_beside_consumer} cluster(s) beside the consumer, vs stock")
+
+
+@pytest.mark.L0
+def test_output_notify_chunk_size_invariance():
+    """The chunk size reorders the tiles only: chunk 256, 512 (N, one chunk) and 1024 (wider than N) give the same bytes."""
+    tokens = sig.ROUTINGS["many_experts_64"]
+    problem = make_problem("plain", tokens, seed=17)
+    results = {
+        chunk: snapshot(Launcher(make_kernel("plain", len(tokens), **sig.notify_options(sig.FFN, chunk)), problem)(problem)) for chunk in (256, 512, 1024)
+    }
+    for chunk in (512, 1024):
+        assert_bitwise(results[chunk], results[256], f"chunk {chunk} vs 256")
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("schedule", ["cooperative", "pingpong"])
+def test_output_notify_slot_release_warm_stress(schedule):
+    """The N-chunk scheduler's claim slot (its own fetch, with the early stop of the extra clusters) is released only after
+    every value read from it is consumed: back-to-back and shared-memory-poisoned launches, every byte against stock."""
+    from warm_stress import StressCase, assert_warm_stress
+
+    tokens = sig.ROUTINGS["big_expert"]
+    problem = make_problem("plain", tokens, seed=13)
+    clusters = 4
+    want = Launcher(make_kernel("plain", len(tokens), schedule), problem)(problem)
+    kernel = make_kernel("plain", len(tokens), schedule, **sig.notify_options(sig.FFN, NOTIFY_CHUNK[schedule], clusters_beside_consumer=2))
+    launcher = Launcher(kernel, problem, max_active_clusters=clusters)
+    buffers = launcher.buffers(problem)
+    assert sig.valid_rows(problem) == problem["rows"], "every row belongs to an expert, so the reference covers the buffers"
+    tile_n = sig.SCHEDULES[schedule][0][1]
+    claims = capacity_of(problem) * -(-sig.FFN // tile_n)
+    assert_warm_stress(
+        StressCase(
+            f"SM90 N_CHUNK scheduler, {schedule}, big expert, {clusters} clusters",
+            launch=lambda: launcher.launch(problem, buffers),
+            outputs={"c": buffers["c"], "d": buffers["d"]},
+            thread_blocks=2 * clusters,
+            refills_per_launch=claims // clusters,
+            reference={"c": want["c"], "d": want["d"]},
+        ),
+        warm=500,
+        poisoned=500,
+        budget_s=30.0,
+    )

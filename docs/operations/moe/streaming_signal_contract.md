@@ -18,13 +18,14 @@ Kernels:
   (`quant/grouped_gemm_quant.py`, FC2 forward) in the output direction (section 4b).
 - dGLU backward on SM100, input direction (section 4a): `MoEGroupedGemmDgluDbiasBf16Kernel` (BF16) and
   `BlockScaledMoEGroupedGemmDgluDbiasKernel` (MXFP8).
+- BF16 on SM90 (Hopper) (section 4d): `MoEGroupedGemmBf16KernelSm90` (`unfused/`, both directions),
+  `MoEGroupedGemmGluBf16KernelSm90` (`glu/`) and `MoEGroupedGemmDgluBf16KernelSm90` (`dglu/`), input direction; the
+  input direction also through `cudnn.ops.grouped_gemm_forward`, `cudnn.ops.grouped_gemm_glu_forward` and
+  `cudnn.ops.grouped_gemm_dglu_backward`.
 - Rubin (SM107): the block-scaled GLU twin `BlockScaledMoEGroupedGemmGluKernel` and dGLU twin
   `BlockScaledMoEGroupedGemmDgluKernel` in the input direction (section 4a), and the quant twin
   `BlockScaledMoEGroupedGemmQuantKernel` (`quant/moe_blockscaled_grouped_gemm_quant_rubin.py`) in the output direction
   (section 4b).
-- BF16 on SM90 (Hopper), input direction (section 4d): `MoEGroupedGemmBf16KernelSm90` (`unfused/`),
-  `MoEGroupedGemmGluBf16KernelSm90` (`glu/`) and `MoEGroupedGemmDgluBf16KernelSm90` (`dglu/`), through
-  `cudnn.ops.grouped_gemm_forward`, `cudnn.ops.grouped_gemm_glu_forward` and `cudnn.ops.grouped_gemm_dglu_backward`.
 
 The GLU-forward, dGLU-backward and quant-forward wrappers (`grouped_gemm_glu_wrapper_sm100`,
 `grouped_gemm_dglu_wrapper_sm100`, `grouped_gemm_quant_wrapper_sm100`) take the options as keyword arguments
@@ -339,7 +340,7 @@ out = grouped_gemm_glu_wrapper_sm100(
 )
 ```
 
-### 4d. SM90 (Hopper) BF16 kernels, input direction
+### 4d. SM90 (Hopper) BF16 kernels
 
 The SM90 plain, GLU and dGLU kernels take the input direction with sections 1 and 2 unchanged (the dGLU without
 `device_layout`, as on SM100). They are reached through the `cudnn.ops` functions that run them on SM90, which take the
@@ -376,6 +377,18 @@ out = cudnn.ops.grouped_gemm_glu_forward(
     streaming_signal_capacity=capacity, streaming_signal_workspace=workspace,
 )
 ```
+
+The SM90 plain kernel also takes the output direction (`N_CHUNK`) with section 3 unchanged, with the same options as the
+SM100 BF16 plain kernel: `streaming_output_notify`, `use_pdl` and `launch_pdl_dependents_at_entry`.
+`cudnn.gemm.cutedsl.grouped.SM90_STREAMING_OUTPUT_NOTIFY` is `True` where it does; read it with
+`getattr(module, "SM90_STREAMING_OUTPUT_NOTIFY", False)`.
+
+| Item | Contract |
+|---|---|
+| tiles counted | CTA tiles (M 128), two per cluster M tile at cluster (2, 1). |
+| schedules | Cooperative and pingpong; each MMA warp group's store warp counts the tiles it stored. |
+| `C` | A multiple of the cluster tile N (CTA tile N times cluster N). |
+| other | The plain kernel only (a fused GLU is rejected), dense weights, `padded_offsets` in global memory. |
 
 ## 5. Programmatic dependent launch (PDL) options
 
@@ -441,7 +454,8 @@ and `test_grouped_gemm_sm90_streaming_signal.py` (the SM90 kernels, through the 
 - Cluster shapes: the input direction (`streaming_signal_capacity`) supports only (2, 1) with the 2-CTA MMA (on SM90,
   (2, 1) with CTA tile M 128); a (1, 1) cluster is **not supported** (the scheduler broadcasts each claim into a peer CTA's shared memory and asserts at
   least two CTAs). `N_CHUNK` supports (2, 1) with the 2-CTA MMA and (1, 1) with the 1-CTA MMA. Other shapes raise
-  `ValueError`, because a CTA could exit while a peer still arrives on its shared memory.
+  `ValueError`, because a CTA could exit while a peer still arrives on its shared memory. On SM90 `N_CHUNK` takes every
+  cluster shape of the plain kernel, since every CTA passes a cluster barrier before it exits.
 - `streaming_signal_capacity` and `N_CHUNK` cannot be combined in one kernel; both need `use_dynamic_sched=True`.
 - N must be known at build time (dense B).
 - `device_layout` requires `streaming_signal_capacity`.
@@ -449,7 +463,8 @@ and `test_grouped_gemm_sm90_streaming_signal.py` (the SM90 kernels, through the 
   block-scaled GLU forward kernel and the BF16 and MXFP8 dGLU kernels, SM100 and the Rubin twins (section 4a);
   `N_CHUNK` on the block-scaled quant forward kernel with BF16 D, SM100 and the Rubin twin (section 4b); all of them
   through the GLU, dGLU and quant wrappers (section 4c); and on SM90 the input direction on the BF16 plain, GLU and dGLU
-  kernels, through the `cudnn.ops` grouped GEMM functions (section 4d). Other recipes are not wired up yet.
+  kernels, through the `cudnn.ops` grouped GEMM functions, and `N_CHUNK` on the BF16 plain kernel (section 4d). Other
+  recipes are not wired up yet.
 
 ## 7. BF16 wgrad, input direction
 
