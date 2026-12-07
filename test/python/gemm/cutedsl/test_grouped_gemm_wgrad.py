@@ -2427,3 +2427,43 @@ def test_grouped_gemm_wgrad_bf16_zero_token_k_major(monkeypatch, a_major, b_majo
     problem = make_grouped_gemm_wgrad_bf16_problem(group_k_list=(256, 0, 512), m=m, n=n, a_major=a_major, b_major=b_major)
     run(problem["a"], problem["b"], problem["offsets"], problem["output"])
     assert_grouped_gemm_wgrad_bf16_close(problem["output"], grouped_gemm_wgrad_bf16_reference(problem))
+
+
+# (kernel module, class) of the dense-output MXFP8 wgrads, by variant.
+_INT64_VARIANT_KERNELS = {
+    "dense": ("moe_blockscaled_grouped_gemm_wgrad_dense", "BlockScaledMoEGroupedGemmWgradDenseKernel"),
+    "reuse": ("moe_blockscaled_grouped_gemm_wgrad_reuse", "BlockScaledMoEGroupedGemmWgradReuseKernel"),
+    "dense-rubin": ("moe_blockscaled_grouped_gemm_wgrad_dense_rubin", "BlockScaledMoEGroupedGemmWgradDenseRubinKernel"),
+    "reuse-rubin": ("moe_blockscaled_grouped_gemm_wgrad_reuse_rubin", "BlockScaledMoEGroupedGemmWgradReuseRubinKernel"),
+}
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("variant", [*_INT64_VARIANT_KERNELS, "wide"])
+def test_wgrad_variant_int64_offsets(monkeypatch, variant):
+    """int64 offsets give the int32 offsets' dW bytes on the global-descriptor, A-reuse and wide BF16 kernels."""
+    import importlib
+
+    if variant == "wide":
+        _require_bf16_wide_device()
+        from cudnn.gemm.cutedsl.grouped.wgrad import _bf16_api
+
+        picked = _record_wide_picks(monkeypatch)
+        monkeypatch.setattr(_bf16_api.GroupedGemmWgradBf16API, "_WIDE_MIN_TILES_PER_CLUSTER", 0)
+        problem = make_grouped_gemm_wgrad_bf16_problem(group_k_list=(256, 0, 1024, 256, 0, 512), m=512, n=1024, a_major="m", b_major="n")
+        run, want = _bf16_wgrad_run, True
+    else:
+        if variant.endswith("rubin"):
+            _global_desc_require_rubin()
+        else:
+            _global_desc_require_sm100()
+        module, name = _INT64_VARIANT_KERNELS[variant]
+        kernel = getattr(importlib.import_module(f"cudnn.gemm.cutedsl.grouped.wgrad.{module}"), name)
+        picked = _global_desc_force_kernel(monkeypatch, kernel)
+        # Long and short experts, an empty one and data past the last offset.
+        problem = _global_desc_problem((1024, 128, 0, 384, 256), 4, seed=19, n=512)
+        run, want = _global_desc_run, kernel
+    int32 = snapshot({"wgrad": run(problem, "dense")})
+    problem["offsets"] = problem["offsets"].to(torch.int64)
+    assert_bitwise({"wgrad": run(problem, "dense")}, int32, f"{variant}: int64 vs int32 offsets")
+    assert picked == [want, want], picked
